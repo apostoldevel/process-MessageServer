@@ -39,7 +39,7 @@ constexpr auto lease_margin = std::chrono::seconds(30);
 // first, under its token, so the locks go "row, then the object" — the order
 // of notify.sweep, which closes the row and then calls the producer on the
 // object. "Object, then row" (the ack libapostol appends last) deadlocks with
-// it at the end of the lease (T1147). The hold is in the batch of the outcome
+// it at the end of the lease. The hold is in the batch of the outcome
 // and its ack — one transaction —, or the lock is gone before the outcome.
 // A stale token is NT409 here, before anything is written.
 std::string held(const db_platform::NotifyRow& row, std::string sql)
@@ -385,7 +385,7 @@ void MessageServer::heartbeat(std::chrono::system_clock::time_point now)
 
 // --- on_stopping / busy -----------------------------------------------------
 //
-// Finish what is started (T666, the owner's В4): nothing new is taken — the
+// Finish what is started: nothing new is taken — the
 // heartbeat that would start it is not called from here on —, and on the path
 // single what is not handed to a transport yet goes back to the queue for
 // another copy. A message whose `send` is requested goes on: its delivery
@@ -430,7 +430,7 @@ bool MessageServer::busy() const
 // --- on_stop -----------------------------------------------------------------
 //
 // What is still out when the stop timeout ends is dropped here: its answer
-// would come into a module without a bot session (T666). The SMTP clients go
+// would come into a module without a bot session. The SMTP clients go
 // first, with the callbacks they hold, then the HTTP client, then the bot.
 // On the path single such a message's row stays taken and returns by its
 // lease — never refused as unsent: it may have gone out.
@@ -925,7 +925,7 @@ void MessageServer::do_send(const std::string& id, std::function<void()> deliver
     }
 #endif
 
-    // Sent again after a lost connection (T627), here and in do_done/do_fail:
+    // Sent again after a lost connection, here and in do_done/do_fail:
     // `send` exists only in `prepared`, `done` and `fail` only in `prepared`
     // and `sending`, so a repeat of one that committed is refused by the
     // workflow and lands where `never` would have — the error handler.

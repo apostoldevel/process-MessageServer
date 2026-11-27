@@ -67,7 +67,7 @@ class Logger;
 //   the notify module, then asks the channel's mode in the same statement and
 //   finds nothing once the channel is `single`.
 //
-// Path `single` (T1103, E4 of T996) — a row of notify.queue, handed to one
+// Path `single` — a row of notify.queue, handed to one
 // MessageServer:
 //   heartbeat()  → until the channel is read `single`: notify.channel_policy;
 //                  then a NotifySubscriber of `outbox` for the life of the
@@ -81,14 +81,14 @@ class Logger;
 //                    sending  → `fail`, outcome unknown: an earlier sender may
 //                               have sent it; never sent twice
 //                    other    → nothing to do, confirmed
-//   an outcome   → notify.hold (the row first: no deadlock with the sweep,
-//                  T1147), `done` or `fail` (and the label), notify.ack — one
+//   an outcome   → notify.hold (the row first: no deadlock with the sweep),
+//                  `done` or `fail` (and the label), notify.ack — one
 //                  transaction, in the scope the message was found in; under a
 //                  token that is not current (NT409) it is rolled back — the
 //                  row is another sender's, and so is the message
 //   no poll      → a lost wake-up is the subscriber's sweep's to repeat
 //
-// The stop (T666, the owner's В4 — finish what is started): on_stopping takes
+// The stop (finish what is started): on_stopping takes
 // nothing new and gives back what is not handed to a transport yet; busy()
 // holds the stop (process.stop_timeout) while a delivery is out; on_stop
 // drops what is still out — on the path single its row stays taken and
