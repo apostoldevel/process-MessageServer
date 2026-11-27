@@ -136,6 +136,9 @@ MessageServer связан с модулем **`message`** платформы [d
         "default": {
           "uri": "https://fcm.googleapis.com/v1/projects/my-project/messages:send",
           "token": "ya29.access-token"
+        },
+        "keyed": {
+          "service_account": "conf/fcm/service-account.json"
         }
       },
       "api": {
@@ -160,7 +163,7 @@ MessageServer связан с модулем **`message`** платформы [d
 | `max_pending` | int | `1000` | Максимальный размер очереди NOTIFY. Уведомления, пришедшие при заполненной очереди, отбрасываются (восстанавливаются polling-fallback). |
 | `fetch_timeout` | int | `30000` | HTTP-таймаут для FCM/API запросов в миллисекундах |
 | `smtp` | object | — | Профили SMTP-серверов (имя → конфигурация) |
-| `fcm` | object | — | Профили FCM (имя → uri/token) |
+| `fcm` | object | — | Профили FCM (имя → uri/token или service_account) |
 | `api` | object | — | Профили generic API (имя → uri/auth/token) |
 
 ### Поля SMTP-профиля
@@ -172,6 +175,18 @@ MessageServer связан с модулем **`message`** платформы [d
 | `username` | string | — | Имя пользователя для аутентификации |
 | `password` | string | — | Пароль для аутентификации |
 | `from` | string | _(username)_ | Адрес отправителя. Если не указан, используется `username`. |
+
+### Поля FCM-профиля
+
+| Поле | Тип | По умолчанию | Описание |
+|------|-----|-------------|----------|
+| `uri` | string | _(см. ниже)_ | Адрес отправки FCM HTTP v1. Если не указан: `https://fcm.googleapis.com/v1/projects/<project_id>/messages:send` с `project_id` ключа, иначе с именем профиля |
+| `auth` | string | `"Bearer"` | Схема авторизации |
+| `token` | string | — | Готовый access token. Не читается, если задан `service_account` |
+| `service_account` | string | — | Путь (относительно prefix) к JSON-ключу сервисного аккаунта Google. Процесс подписывает ключом утверждение RS256 (scope `https://www.googleapis.com/auth/firebase.messaging`), обменивает его на `token_uri` ключа (OAuth 2.0 JWT bearer grant) и заменяет токен до истечения. Ошибка выпуска пишется в лог и повторяется с нарастающей паузой; ключ и токен в лог не пишутся. Сообщения берутся в работу, когда каждый такой профиль получил первый ответ |
+| `content_type` | string | `"application/json"` | Тип содержимого тела сообщения |
+
+Сообщение для профиля без выпущенного токена завершается ошибкой `FCM access token is not issued for profile: <name>`; ответ `401` от FCM сбрасывает токен, и следующий heartbeat выпускает новый. Файл ключа — вне системы контроля версий, доступен на чтение только пользователю службы.
 
 Также необходимы:
 * Строка подключения `postgres.helper` в конфигурации

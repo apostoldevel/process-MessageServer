@@ -16,6 +16,11 @@ namespace apostol
 static constexpr const char* kFcmUrlTemplate =
     "https://fcm.googleapis.com/v1/projects/{}/messages:send";
 
+// How long the start waits for the first answer of each keyed FCM profile, and
+// how often a token FCM answers 401 to is dropped.
+static constexpr auto fcm_start_wait   = std::chrono::seconds(60);
+static constexpr auto fcm_reject_every = std::chrono::seconds(60);
+
 #ifdef MESSAGESERVER_NOTIFY
 namespace
 {
@@ -104,12 +109,7 @@ void MessageServer::load_config(Application& app)
     if (c.contains("fcm") && c["fcm"].is_object()) {
         for (auto& [name, val] : c["fcm"].items()) {
             if (!val.is_object()) continue;
-            ApiProfile p;
-            p.uri          = val.value("uri", "");
-            p.auth         = val.value("auth", "Bearer");
-            p.token        = val.value("token", "");
-            p.content_type = val.value("content_type", "application/json");
-            fcm_profiles_[name] = std::move(p);
+            load_fcm_profile(app, name, val);
         }
     }
 
@@ -125,6 +125,137 @@ void MessageServer::load_config(Application& app)
             api_profiles_[name] = std::move(p);
         }
     }
+}
+
+// --- load_fcm_profile --------------------------------------------------------
+//
+// `service_account` — the path of a service account JSON key: the token is
+// issued by the process (refresh_fcm_tokens) and `token` is not read. A key
+// that cannot be loaded leaves the profile without a token: its messages are
+// failed with a text that names the key, and the reason is in the log — never
+// the key itself.
+
+void MessageServer::load_fcm_profile(Application& app, const std::string& name, const nlohmann::json& val)
+{
+    FcmProfile p;
+    p.api.uri          = val.value("uri", "");
+    p.api.auth         = val.value("auth", "Bearer");
+    p.api.token        = val.value("token", "");
+    p.api.content_type = val.value("content_type", "application/json");
+
+    auto sa = val.find("service_account");
+    if (sa != val.end() && sa->is_string() && !sa->get<std::string>().empty()) {
+        p.api.token.clear();
+        const std::string path = app.resolve_path(sa->get<std::string>()).string();
+        std::string error;
+        if (auto key = fcm::load_service_account(path, error)) {
+            p.account = std::make_unique<FcmAccount>();
+            p.account->key = std::move(*key);
+            if (p.api.uri.empty() && !p.account->key.project_id.empty())
+                p.api.uri = fmt::format(kFcmUrlTemplate, p.account->key.project_id);
+            logger_->notice("MessageServer: FCM profile \"{}\" — service account key {} loaded", name, path);
+        } else {
+            p.key_failed = true;
+            logger_->error("MessageServer: FCM profile \"{}\" — service account key {}: {}", name, path, error);
+        }
+    }
+
+    fcm_profiles_[name] = std::move(p);
+}
+
+// --- refresh_fcm_tokens ------------------------------------------------------
+//
+// The token of a keyed profile: an RS256 assertion signed with the key is
+// exchanged at the key's token_uri (the JWT bearer grant). ServiceToken decides
+// when: none held, within its renewal margin of the expiry, or past the back-off
+// of a failure. The answer comes back through FetchClient; a callback that
+// outlives the token (the process stopped) reports nothing.
+
+void MessageServer::refresh_fcm_tokens()
+{
+    if (!fetch_)
+        return;
+    for (auto& [name, p] : fcm_profiles_) {
+        if (p.account && p.account->token.needs_refresh())
+            issue_fcm_token(name, *p.account);
+    }
+}
+
+void MessageServer::issue_fcm_token(const std::string& profile, FcmAccount& account)
+{
+    account.token.begin_refresh();
+    const auto generation = ++account.generation;
+
+    std::string error;
+    const std::string assertion = fcm::make_assertion(account.key, std::chrono::system_clock::now(), error);
+    if (assertion.empty()) {
+        logger_->error("MessageServer: FCM profile \"{}\" — token not issued: {}", profile, error);
+        account.token.failed();
+        account.answered = true;
+        return;
+    }
+
+    const std::vector<std::pair<std::string, std::string>> headers = {
+        {"Content-Type", "application/x-www-form-urlencoded"},
+        {"Accept",       "application/json"}
+    };
+
+    std::weak_ptr<const int> alive = account.token.lifetime();
+    FcmAccount* acc = &account;
+
+    fetch_->post(account.key.token_uri, fcm::token_request_body(assertion), headers,
+        [this, alive, acc, profile, generation](FetchResponse resp) {
+            // A request the token gave up on (its refresh deadline) and issued
+            // again is not this answer's to report.
+            if (alive.expired() || acc->generation != generation)
+                return;
+            std::string why;
+            auto r = fcm::parse_token_response(resp.status_code, resp.body, why);
+            acc->answered = true;
+            if (!r) {
+                logger_->error("MessageServer: FCM profile \"{}\" — token not issued: {}", profile, why);
+                acc->token.failed();
+                return;
+            }
+            const auto life = r->expires_in;
+            acc->token.issued(std::move(r->access_token), {}, life);
+            if (!acc->token.valid()) {
+                logger_->error("MessageServer: FCM profile \"{}\" — token not issued: unusable life {}s",
+                               profile, life.count());
+                return;
+            }
+            logger_->notice("MessageServer: FCM profile \"{}\" — token issued, valid {}s", profile, life.count());
+        },
+        [this, alive, acc, profile, generation](std::string_view err) {
+            if (alive.expired() || acc->generation != generation)
+                return;
+            acc->answered = true;
+            logger_->error("MessageServer: FCM profile \"{}\" — token not issued: {}", profile, err);
+            acc->token.failed();
+        });
+}
+
+bool MessageServer::fcm_answered() const
+{
+    // Bounded: a first answer that never comes must not hold the mail and the
+    // API messages too.
+    if (std::chrono::steady_clock::now() - started_at_ >= fcm_start_wait)
+        return true;
+    return std::all_of(fcm_profiles_.begin(), fcm_profiles_.end(), [](const auto& p) {
+        return !p.second.account || p.second.account->answered;
+    });
+}
+
+void MessageServer::reject_fcm_token(FcmAccount& account, const std::string& token)
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (token.empty() || account.token.token() != token)
+        return;
+    if (account.rejected_at != std::chrono::steady_clock::time_point{} && now - account.rejected_at < fcm_reject_every)
+        return;
+    account.rejected_at = now;
+    account.token.invalidate();
+    logger_->warn("MessageServer: FCM refused the token (401) — a new one is issued");
 }
 
 // --- on_start ----------------------------------------------------------------
@@ -148,6 +279,8 @@ void MessageServer::on_start(EventLoop& loop, Application& app)
     // FetchClient for FCM / API HTTP dispatches
     fetch_ = std::make_unique<FetchClient>(loop);
 
+    started_at_ = std::chrono::steady_clock::now();
+
     // Load connector configs (must be before set_timeout — fetch_timeout_ms_ loaded here)
     load_config(app);
 
@@ -170,9 +303,10 @@ void MessageServer::heartbeat(std::chrono::system_clock::time_point now)
         return;
 
     bot_->refresh_if_needed();
+    refresh_fcm_tokens();
 
     if (status_ == Status::stopped) {
-        if (bot_->valid())
+        if (bot_->valid() && fcm_answered())
             status_ = Status::running;
         return;
     }
@@ -589,10 +723,34 @@ void MessageServer::send_fcm(const std::string& id, const std::string& profile,
         return;
     }
 
-    auto& prof = it->second;
+    // fcm_profiles_ is not changed after load_config: the pointer outlives the
+    // wait for `send`.
+    FcmProfile* fp = &it->second;
+    const auto& prof = fp->api;
 
-    if (prof.token.empty()) {
+    if (fp->key_failed) {
+        do_fail(id, "FCM service account key is not loaded for profile: " + profile);
+        return;
+    }
+    if (!fp->account && prof.token.empty()) {
         do_fail(id, "FCM access token is empty for profile: " + profile);
+        return;
+    }
+
+    // A keyed profile without a token is waiting for its issue (the start, an
+    // outage of the issuer, a token the issuer refused): the message has not
+    // been touched, so it is left for later rather than failed — forgotten on
+    // the path legacy (the poll finds it `prepared` again), given back on the
+    // path single.
+    if (fp->account && !fp->account->token.valid()) {
+        logger_->warn("MessageServer: message {} — FCM token of profile \"{}\" not issued yet, left for later", id, profile);
+#ifdef MESSAGESERVER_NOTIFY
+        if (single(id)) {
+            give_back(id, "unsent: the FCM token is not issued yet");
+            return;
+        }
+#endif
+        delete_message(id);
         return;
     }
 
@@ -600,21 +758,34 @@ void MessageServer::send_fcm(const std::string& id, const std::string& profile,
     if (url.empty())
         url = fmt::format(kFcmUrlTemplate, profile);
 
-    std::vector<std::pair<std::string, std::string>> headers = {
-        {"Authorization", prof.auth + " " + prof.token},
-        {"Content-Type",  prof.content_type}
-    };
-
-    do_send(id, [this, id, url, content, headers] {
+    do_send(id, [this, id, url, content, fp] {
         auto mi = messages_.find(id);
         if (mi == messages_.end() || !fetch_)
             return;
         mi->second.phase = Phase::delivering;
 
+        // The token is read at the delivery: it may have been replaced while
+        // `send` was committed. Not checked again: `send` is out, the message is
+        // past being left for later, and an empty token is FCM's 401 to report.
+        std::string token = fp->account ? fp->account->token.token() : fp->api.token;
+
+        const std::vector<std::pair<std::string, std::string>> headers = {
+            {"Authorization", fp->api.auth + " " + token},
+            {"Content-Type",  fp->api.content_type}
+        };
+
         fetch_->post(url, content, headers,
-            [this, id](FetchResponse resp) {
+            [this, id, fp, token = std::move(token)](FetchResponse resp) {
                 if (!awaiting(id))
                     return;
+
+                // The issuer no longer accepts the token: it is dropped and the
+                // next heartbeat issues a new one — only if it is still the one
+                // this request carried (a late answer must not drop its
+                // successor), and at most once a minute (a 401 that is not about
+                // the token must not turn every push into a token request).
+                if (resp.status_code == 401 && fp->account)
+                    reject_fcm_token(*fp->account, token);
 
                 if (resp.status_code >= 200 && resp.status_code < 300) {
                     // Try to extract FCM message name from response

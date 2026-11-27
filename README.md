@@ -136,6 +136,9 @@ In the application config (`conf/apostol.json`):
         "default": {
           "uri": "https://fcm.googleapis.com/v1/projects/my-project/messages:send",
           "token": "ya29.access-token"
+        },
+        "keyed": {
+          "service_account": "conf/fcm/service-account.json"
         }
       },
       "api": {
@@ -160,7 +163,7 @@ In the application config (`conf/apostol.json`):
 | `max_pending` | int | `1000` | Maximum NOTIFY queue size. Notifications arriving when the queue is full are dropped (recovered by polling fallback). |
 | `fetch_timeout` | int | `30000` | HTTP timeout for FCM/API requests in milliseconds |
 | `smtp` | object | — | SMTP server profiles (name → config) |
-| `fcm` | object | — | FCM profiles (name → uri/token) |
+| `fcm` | object | — | FCM profiles (name → uri/token or service_account) |
 | `api` | object | — | Generic API profiles (name → uri/auth/token) |
 
 ### SMTP profile fields
@@ -172,6 +175,18 @@ In the application config (`conf/apostol.json`):
 | `username` | string | — | SMTP authentication username |
 | `password` | string | — | SMTP authentication password |
 | `from` | string | _(username)_ | Envelope sender address. If omitted, `username` is used. |
+
+### FCM profile fields
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `uri` | string | _(see below)_ | FCM HTTP v1 send endpoint. If omitted: `https://fcm.googleapis.com/v1/projects/<project_id>/messages:send` with the key's `project_id`, else with the profile name |
+| `auth` | string | `"Bearer"` | Authorization scheme |
+| `token` | string | — | A ready access token. Not read when `service_account` is set |
+| `service_account` | string | — | Path (relative to the prefix) of a Google service account JSON key. The process signs an RS256 assertion with the key (scope `https://www.googleapis.com/auth/firebase.messaging`), exchanges it at the key's `token_uri` (OAuth 2.0 JWT bearer grant) and replaces the token before it expires. A failed issue is logged and retried with back-off; the key and the token are never logged. Messages are taken once every keyed profile has had its first answer |
+| `content_type` | string | `"application/json"` | Content type of the message body |
+
+A message for a profile whose token is not issued is failed with `FCM access token is not issued for profile: <name>`; an answer `401` from FCM drops the token, and the next heartbeat issues a new one. Keep the key file out of version control and readable only by the service user.
 
 The process also requires:
 * `postgres.helper` connection string in the config

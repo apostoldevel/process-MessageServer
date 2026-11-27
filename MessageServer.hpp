@@ -7,6 +7,11 @@
 #include "apostol/pg.hpp"
 #include "apostol/smtp_client.hpp"
 #include "apostol/fetch_client.hpp"
+#include "apostol/service_token.hpp"
+
+#include "MessageServer/FcmServiceAccount.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <deque>
@@ -100,13 +105,23 @@ class Logger;
 //         "default": { "host": "smtp.host", "port": 587, "username": "...", "password": "..." }
 //       },
 //       "fcm": {
-//         "default": { "uri": "https://fcm.googleapis.com/...", "token": "..." }
+//         "default": { "uri": "https://fcm.googleapis.com/...", "token": "..." },
+//         "keyed":   { "service_account": "conf/fcm/service-account.json" }
 //       },
 //       "api": {
 //         "profile": { "uri": "https://...", "auth": "Bearer", "token": "..." }
 //       }
 //     }
 //   }
+//
+// An FCM profile with `service_account` (the path of a Google service account
+// JSON key, relative to the prefix) needs no `token`: the process signs an
+// assertion with the key, exchanges it for an access token and replaces the
+// token before it expires (ServiceToken). Without `uri` such a profile posts to
+// the key's project_id. A failed issue is logged and retried with back-off; the
+// key and the token are never logged. The process waits (up to a minute) for
+// each keyed profile's first answer before it takes messages; a push for a
+// keyed profile without a token is left for later, not failed.
 //
 class MessageServer final : public ProcessModule
 {
@@ -177,7 +192,24 @@ private:
         std::string content_type;   // "application/json" default
     };
 
-    std::unordered_map<std::string, ApiProfile> fcm_profiles_;
+    // An FCM profile keyed by a service account: the token is issued here.
+    struct FcmAccount
+    {
+        fcm::ServiceAccount key;
+        ServiceToken        token;
+        bool                answered{false};   // the first issue has an outcome
+        unsigned            generation{0};     // of the request in flight
+        std::chrono::steady_clock::time_point rejected_at{};   // last 401 that dropped the token
+    };
+
+    struct FcmProfile
+    {
+        ApiProfile api;
+        std::unique_ptr<FcmAccount> account;   // null: `token` from the config
+        bool key_failed{false};                // `service_account` given, the key not loaded
+    };
+
+    std::unordered_map<std::string, FcmProfile> fcm_profiles_;
     std::unordered_map<std::string, ApiProfile> api_profiles_;
 
     // -- NOTIFY ---------------------------------------------------------------
@@ -200,6 +232,15 @@ private:
                    const std::string& content);
     void send_fcm(const std::string& id, const std::string& profile,
                   const std::string& content);
+    /// Issue the token of every keyed FCM profile that is due (heartbeat).
+    void refresh_fcm_tokens();
+    void issue_fcm_token(const std::string& profile, FcmAccount& account);
+    /// Every keyed FCM profile has had the outcome of its first issue.
+    bool fcm_answered() const;
+    /// FCM answered 401 to a request that carried @p token.
+    void reject_fcm_token(FcmAccount& account, const std::string& token);
+    std::chrono::steady_clock::time_point started_at_{};
+
     void send_api(const std::string& id, const std::string& profile,
                   const std::string& address, const std::string& content);
 
@@ -260,6 +301,7 @@ private:
     void on_fatal(const std::string& error);
 
     void load_config(Application& app);
+    void load_fcm_profile(Application& app, const std::string& name, const nlohmann::json& val);
 };
 
 } // namespace apostol
